@@ -1,0 +1,151 @@
+import os
+import gradio as gr
+import google.generativeai as genai
+from gtts import gTTS
+from pydub import AudioSegment
+from PIL import Image
+import tempfile
+import re  # for cleaning symbols
+
+# 🛡️ API Key Setup
+os.environ["GOOGLE_API_KEY"] = "AIzaSyAieKMeO2_-0Ufu5iYOF38eyNxA0BJgu1I"
+genai.configure(api_key=os.environ["GOOGLE_API_KEY"])
+
+# 🤖 Gemini Models
+chat_model = genai.GenerativeModel("gemini-2.0-flash")
+vision_model = genai.GenerativeModel("gemini-1.5-flash")
+
+# 🌟 Jack Intro
+JACK_INTRO = "Hi, I am Jack! How can I assist you?"
+
+# 🎙️ TTS Helper (gTTS + pydub for slow/male-like voice)
+def text_to_speech(text, lang="en"):
+    clean_text = re.sub(r"[\${}<>\*_\~`#]", "", text)
+
+    # Step 1: gTTS se audio generate karo
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as fp:
+        tts = gTTS(text=clean_text, lang=lang)
+        tts.save(fp.name)
+
+        # Step 2: Pydub se modify karo
+        sound = AudioSegment.from_file(fp.name, format="mp3")
+
+        # 🐢 Slow (0.9x speed)
+        sound = sound._spawn(sound.raw_data, overrides={
+            "frame_rate": int(sound.frame_rate * 0.9)
+        }).set_frame_rate(sound.frame_rate)
+
+        # 🔊 Pitch deep (male-like)
+        sound = sound._spawn(sound.raw_data, overrides={
+            "frame_rate": int(sound.frame_rate * 0.85)
+        }).set_frame_rate(sound.frame_rate)
+
+        # Step 3: Final audio save
+        final_fp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+        sound.export(final_fp.name, format="mp3")
+
+        return final_fp.name
+
+
+# 💬 Travel Bot (Jack)
+def jack_chat(message, history):
+    # 🔹 System prompt
+    system_prompt = """You are Jack, a friendly travel and help assistant.
+    - Understand Hinglish (Hindi + English mixed input).
+    - Always reply in clear, simple English.
+    - Introduce yourself as 'Hi, I am Jack...' ONLY in the very first response."""
+
+    contents = [system_prompt]
+
+    # Add conversation history
+    for human, ai in history:
+        if human:
+            contents.append(f"User: {human}")
+        if ai:
+            contents.append(f"Jack: {ai}")
+    contents.append(f"User: {message}")
+
+    try:
+        response = chat_model.generate_content(contents)
+        reply = response.text if hasattr(response, "text") else "❌ No response from Gemini."
+    except Exception as e:
+        reply = f"⚠️ Error: {e}"
+
+    # 🎙️ Convert reply into slow male-like speech
+    voice_file = text_to_speech(reply, lang="en")
+    return history + [[message, reply]], voice_file
+
+
+# 🖼️ Car Problem Image Helper with voice
+def process_image_and_query(image_file, query):
+    if image_file is None or query.strip() == "":
+        return "❌ Please upload an image and enter your query.", None
+    try:
+        img = Image.open(image_file)
+        prompt = f"User is facing a car problem. Suggest solution based on this image:\n{query}\nReply in clear English without symbols."
+        response = vision_model.generate_content([prompt, img])
+        text_reply = response.text if hasattr(response, "text") else "❌ No response from Gemini."
+
+        voice_file = text_to_speech(text_reply, lang="en")
+        return text_reply, voice_file
+    except Exception as e:
+        return f"❌ Error: {str(e)}", None
+
+
+# ------------------- Gradio UI -------------------
+with gr.Blocks(theme=gr.themes.Soft()) as demo:
+    gr.Markdown("<h1>🚗 Travel Buddy Jack</h1>")
+    gr.Markdown("### Features: Travel Bot | Car Problem Helper | Voice Assistant (English replies)")
+
+    # ---------------- Travel Bot ----------------
+    with gr.Tab("🛣️ Travel & Route Bot"):
+        chatbot = gr.Chatbot()
+        msg = gr.Textbox(placeholder="Type your travel query to Jack...")
+        state = gr.State([])
+        jack_audio = gr.Audio(label="Jack Speaking...", type="filepath", autoplay=True)
+
+        def add_user_message(m, history):
+            m = (m or "").strip()
+            if m == "":
+                return "", history
+            history = history + [[m, None]]
+            return "", history
+
+        def bot_reply(history):
+            if not history:
+                return history, None
+            message = history[-1][0]
+            updated_history, voice_file = jack_chat(message, history[:-1])
+            return updated_history, voice_file
+
+        msg.submit(add_user_message, [msg, state], [msg, state]).then(
+            bot_reply, state, [chatbot, jack_audio]
+        )
+
+        gr.Button("👋 Call Jack").click(
+            lambda: ([["", JACK_INTRO]], text_to_speech(JACK_INTRO, lang="en")),
+            None,
+            [chatbot, jack_audio]
+        )
+
+    # ---------------- Car Problem Image Helper ----------------
+    with gr.Tab("🛠️ Car Problem Image Helper"):
+        with gr.Row():
+            image_in = gr.Image(label="📸 Upload Car Image", type="filepath")
+            query_in = gr.Textbox(label="🔧 Enter your problem/question")
+        image_out = gr.Textbox(label="📝 Solution", lines=30)
+        voice_out = gr.Audio(label="Jack Speaking...", type="filepath", autoplay=True)
+        gr.Button("Analyze").click(process_image_and_query, [image_in, query_in], [image_out, voice_out])
+
+    # ---------------- Jack Voice Assistant ----------------
+    with gr.Tab("🎙️ Jack Voice Assistant"):
+        voice_chat = gr.Chatbot()
+        voice_msg = gr.Textbox(placeholder="Talk to Jack...")
+        voice_state = gr.State([])
+        voice_audio = gr.Audio(label="Jack Speaking...", type="filepath", autoplay=True)
+
+        voice_msg.submit(add_user_message, [voice_msg, voice_state], [voice_msg, voice_state]).then(
+            bot_reply, voice_state, [voice_chat, voice_audio]
+        )
+
+demo.launch(debug=True, share=True)
